@@ -1,120 +1,69 @@
 # Enterprise RAG
 
-Production-style Retrieval-Augmented Generation over your own documents (PDF / Markdown / TXT), with hybrid search, reranking, citations, refusal logic, hallucination checks, evaluation, streaming UI, Docker and CI.
+Chat with your own documents. Upload PDFs, Markdown or text files, ask questions in plain English, and get answers that point to the exact file, page and section they came from.
 
-```
-React (Vite) ──SSE──► FastAPI
-                        ├─ INGEST: load → clean → chunk (markdown-aware) → embed (bge-small) → Qdrant + BM25
-                        └─ QUERY:  embed → vector + BM25 → RRF fusion → cross-encoder rerank
-                                   → relevance gate → LLM with [n] citations → groundedness check
-```
+## What it does
 
-## Features
+1. **You upload documents**, for example company policies, manuals or reports.
+2. **You ask a question**, such as *"How many annual leave days do I get?"*
+3. **The system finds the most relevant parts** of your documents.
+4. **An AI model writes the answer** using only those parts, with numbered sources like `[1]`.
+5. **You can click a source** to see the original text it came from.
 
-| Area | What it does |
-|---|---|
-| Ingestion | Content-hash `doc_id` (idempotent uploads), page-level PDF loading (page citations), text cleaning |
-| Chunking | `fixed`, `recursive`, `markdown` (heading path like `HR Policy > Leave > Annual`), contextual chunk headers |
-| Retrieval | Qdrant vectors + BM25 keywords, fused with Reciprocal Rank Fusion, `doc_ids` filtering |
-| Reranking | `BAAI/bge-reranker-base` cross-encoder over the top 20 candidates |
-| Guardrails | Relevance gate (no LLM call when nothing relevant), citation-required prompt, prompt-injection rule, lexical groundedness check, invalid-citation detection |
-| LLM | Any OpenAI-compatible API (Ollama, OpenAI, Groq…), streaming, retries with exponential backoff |
-| API | FastAPI: upload / list / delete documents, `/query`, `/query/stream` (SSE) |
-| UI | React + Tailwind: upload, per-document filter, streaming chat, citation cards, groundedness badge, latency |
-| Eval | Golden set (36 Qs incl. unanswerable), Hit@5 / MRR grid over chunker × size × mode, refusal accuracy, optional RAGAS |
-| Ops | Offline test doubles (hash embedder, fake LLM), pytest, ruff, Dockerfiles, docker compose, GitHub Actions |
+If the answer isn't in your documents, it says *"I don't have enough information"* instead of making something up.
 
-## Quick start (local)
+## Why it's useful
 
-Prerequisites: Python 3.11+, Node 20+, and an LLM, e.g. [Ollama](https://ollama.com) (`ollama pull llama3`).
+- **Saves time.** No need to search through long PDFs by hand.
+- **Trustworthy answers.** Every answer shows its sources, so you can check it.
+- **Fewer made-up answers.** It refuses when the documents don't cover the question, and it flags any sentence that may not be supported.
+- **Private.** It can run fully on your own computer with a local AI model (Ollama), so your documents never leave your machine.
+- **Flexible.** It works with local models or hosted ones like OpenAI or Groq.
 
+Example uses: an HR policy assistant, an IT helpdesk bot, searching internal knowledge, or studying from lecture notes.
+
+## How it works (simply)
+
+- **Search by meaning and by keyword.** It finds text that means the same thing as your question, and also exact matches like policy codes (`POL-2024-07`).
+- **Re-ranking.** A second model picks the best 5 matches out of the top 20.
+- **Answer with citations.** The AI is told to use only those passages and to cite them.
+- **Safety checks.** The answer is checked against the sources and shown with a "Grounded %" badge.
+
+## How to use it
+
+You need Python 3.11+, Node.js 20+, and [Ollama](https://ollama.com) (run `ollama pull llama3` once).
+
+**1. Start the backend**
 ```bash
-# backend
 cd backend
 python -m venv .venv
-.venv\Scripts\activate            # Linux/macOS: source .venv/bin/activate
+.venv\Scripts\activate            # Mac/Linux: source .venv/bin/activate
 pip install -e ".[ml,dev]"
-cp ../.env.example .env           # set RAG_LLM_MODEL etc.
-uvicorn rag.api.main:app --reload --port 8000     # Swagger UI: http://localhost:8000/docs
+copy ..\.env.example .env         # Mac/Linux: cp ../.env.example .env
+uvicorn rag.api.main:app --port 8000
+```
 
-# frontend (new terminal)
+**2. Start the frontend** (in a new terminal)
+```bash
 cd frontend
 npm install
-npm run dev                       # http://localhost:5173
+npm run dev
 ```
 
-Upload the files in `backend/sample_docs/` and ask e.g. *"Can I fly business class on an 8 hour flight?"*.
+**3. Open http://localhost:5173**, upload the files in `backend/sample_docs/`, and ask a question.
 
-## Docker
-
+**Or run everything with Docker:**
 ```bash
-cp .env.example .env
-docker compose up --build         # UI: http://localhost:3000   API: http://localhost:8000
-```
-The backend reaches Ollama on the host through `host.docker.internal`. Point `RAG_LLM_BASE_URL` at OpenAI/Groq in `.env` to use a hosted model instead.
-
-## Configuration
-
-All settings are environment variables with the `RAG_` prefix (see [config.py](backend/src/rag/config.py)):
-
-| Variable | Default | Notes |
-|---|---|---|
-| `RAG_LLM_BASE_URL` / `RAG_LLM_API_KEY` / `RAG_LLM_MODEL` | Ollama, `llama3.1:8b` | any OpenAI-compatible endpoint |
-| `RAG_CHUNKER` / `RAG_CHUNK_SIZE` / `RAG_CHUNK_OVERLAP` | `markdown` / 800 / 120 | |
-| `RAG_RETRIEVAL_MODE` | `hybrid` | `vector`, `bm25`, `hybrid` |
-| `RAG_RERANKER` | `cross-encoder` | `none` = no model, keeps fused order |
-| `RAG_MIN_RELEVANCE_SCORE` | 0.15 | below → refuse without calling the LLM |
-| `RAG_GROUNDEDNESS_THRESHOLD` | 0.6 | below → answer flagged in the UI |
-| `RAG_QDRANT_URL` | unset | unset = embedded Qdrant in `./data/qdrant` |
-| `RAG_EMBEDDING_PROVIDER` / `RAG_LLM_PROVIDER` | real | `hash` / `fake` for offline tests |
-
-## API
-
-| Method | Path | |
-|---|---|---|
-| GET | `/health` | liveness |
-| POST | `/documents` | multipart `file`; 413 if > 20 MB, 415 if unsupported/no text |
-| GET | `/documents` | `[{doc_id, source, chunks}]` |
-| DELETE | `/documents/{doc_id}` | removes from Qdrant and BM25 |
-| POST | `/query` | `{question, doc_ids?}` → answer, citations, groundedness, latency, usage |
-| POST | `/query/stream` | SSE events: `sources` → `token`* → `done` (or `error`) |
-
-## Evaluation
-
-```bash
-cd backend
-python eval/retrieval_eval.py              # grid: 3 chunkers × 4 sizes × 4 modes → Hit@5, MRR
-python eval/retrieval_eval.py --offline    # no model downloads (hash embedder)
-python eval/generation_eval.py             # end-to-end with your LLM: refusal accuracy, citations, groundedness
-python eval/generation_eval.py --ragas     # + RAGAS (pip install -e ".[eval]", needs a judge LLM)
+docker compose up --build         # then open http://localhost:3000
 ```
 
-Retrieval results (fill in from `eval/results_retrieval.json` after running):
-
-| Config | Hit@5 | MRR |
-|---|---|---|
-| fixed-512, vector | | |
-| markdown-800, hybrid | | |
-| markdown-800, hybrid+rerank | | |
-
-## Tests
-
-```bash
-cd backend
-pytest -v          # fully offline: hash embedder, lexical reranker, fake LLM, in-memory Qdrant
-ruff check .
+To use OpenAI instead of Ollama, edit `.env`:
+```
+RAG_LLM_BASE_URL=https://api.openai.com/v1
+RAG_LLM_API_KEY=sk-...
+RAG_LLM_MODEL=gpt-4o-mini
 ```
 
-## Design notes
+## Built with
 
-- **Contextual chunk headers**: the section path is prepended before embedding, so "14 days" knows it is about *annual* leave.
-- **BGE query prefix**: BGE was trained with an instruction on the query side; leaving it out hurts retrieval.
-- **RRF over score mixing**: cosine (0–1) and BM25 (0–25+) are not comparable; ranks are.
-- **Two-stage retrieval**: fast bi-encoder + BM25 for recall, slow cross-encoder for precision on the top 20.
-- **BM25 persisted as JSON**, not pickle: unpickling an untrusted file can execute code.
-- **Dependency injection**: every component is passed into `RAGPipeline`, so CI runs without GPU, network, or model downloads.
-- **Lexical groundedness vs LLM-as-judge**: the lexical check is free and deterministic; a judge LLM is more accurate but doubles LLM cost and latency.
-
-## Future work
-
-OCR for scanned PDFs · semantic cache · query rewriting / HyDE for follow-ups · conversation memory · 👍/👎 feedback feeding the golden set · auth + multi-tenant filters · rate limiting (`slowapi`) · async ingestion queue · Langfuse tracing.
+Python · FastAPI · Qdrant · BM25 · Sentence-Transformers · React · TypeScript · Tailwind CSS · Docker · GitHub Actions
